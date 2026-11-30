@@ -1,13 +1,18 @@
+import gc
 import math
 import os
 import subprocess
+import threading
 import uuid
 
-import librosa
+
 import pretty_midi
 from pydub import AudioSegment
-from basic_pitch.inference import predict, Model
-from basic_pitch import ICASSP_2022_MODEL_PATH
+# 【変更】basic_pitch と librosa は、重いので、使うときまで読み込まない
+# （ドラムだけを使う間は、TensorFlowなどを読み込まずに済む）
+
+
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SOUNDFONT = os.environ.get(
@@ -16,8 +21,41 @@ SOUNDFONT = os.environ.get(
 )
 WORK_DIR = os.path.join(BASE_DIR, "work")
 
-# Basic Pitchのモデルは最初に1回だけ読み込む（毎回読み込むと遅いため）
-model = Model(ICASSP_2022_MODEL_PATH)
+
+
+
+# 【変更】Basic Pitchのモデルは、最初に使うときに1回だけ読み込む
+_model = None
+_model_lock = threading.Lock()
+# 【変更】音程の解析は、同時に1つだけにする（メモリの使いすぎを防ぐ）
+_predict_lock = threading.Semaphore(1)
+
+
+
+
+def get_model():
+    """Basic Pitchのモデルを返す（なければ、ここで1回だけ読み込む）"""
+    global _model
+    if _model is None:
+        with _model_lock:
+            if _model is None:
+                from basic_pitch.inference import Model
+                from basic_pitch import ICASSP_2022_MODEL_PATH
+                _model = Model(ICASSP_2022_MODEL_PATH)
+    return _model
+
+
+
+
+def _remove(path):
+    """【変更】途中でできた一時ファイルを消す（なくてもエラーにしない）"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+
 
 # ---- 音程のある楽器（Basic Pitchで音程を読み取る） ----
 PROGRAMS = {
@@ -25,6 +63,9 @@ PROGRAMS = {
     "bass": 33,    # エレキベース（指弾き）
     "piano": 0,    # アコースティックピアノ
 }
+
+
+
 
 # ---- 音域の住み分け（歌の高さを、1オクターブ単位でずらして、各楽器の中心に近づける） ----
 TARGET_CENTER = {  # 目標の中心の高さ（MIDI番号）。音域の帯が重ならないように決めている
@@ -38,6 +79,9 @@ TRANSPOSE = {      # オクターブ寄せのあとに、さらに半音単位�
     "piano": 0,
 }
 
+
+
+
 # ---- 検出した音の後処理（ここに書いた楽器だけに効く。ベースは入れていない） ----
 CLEAN_PARTS = ["guitar", "piano"]
 MERGE_GAP_SEC = 0.1                # 同じ高さの音の間がこれ以下なら、1つの音につなげる（秒）
@@ -46,6 +90,9 @@ ABSORB_SHORT_SEC = 0.25            # これより短い音は、前後の近い�
 ABSORB_MAX_GAP_SEC = 0.15          # 吸収するときに許す、音と音のすき間（秒）
 ABSORB_MAX_SEMITONES = 2           # 吸収するときに許す、高さの違い（半音）
 
+
+
+
 # ---- 音が伸びるのを抑える設定（ここに書いた楽器だけに効く。ベースは入れていない） ----
 MAX_NOTE_SEC = {   # 1音の最大の長さ（秒）。反響などで伸びた音を、この長さで切る
     "guitar": 0.7,
@@ -53,6 +100,9 @@ MAX_NOTE_SEC = {   # 1音の最大の長さ（秒）。反響などで伸びた�
 }
 MIN_GAP_SEC = 0.1  # 次の音との間がこれより短いときは、重なりを整えない（秒）
 DRY_PARTS = ["guitar", "piano"]  # リバーブとコーラスを切って、すっきりした音にする楽器
+
+
+
 
 # ---- ドラム（リズムだけ読み取って、決まったドラム音を鳴らす） ----
 DRUM_NOTES = {
@@ -64,14 +114,32 @@ ONSET_DELTA = 0.1       # 大きいほど、はっきりした音だけを拾う
 ONSET_MIN_GAP = 0.1     # 同じ音を二重に拾わないための最小の間隔（秒）
 ONSET_SKIP_START = 0.1  # 録音の最初のごく短い間は、ノイズを誤って拾いやすいので無視する（秒）
 
+
+
+
 MIN_NOTE_SEC = 0.02     # 編集で音の長さを縮めても、これより短くはしない（秒）
 
+
+
+
 SUPPORTED_PARTS = list(PROGRAMS) + list(DRUM_NOTES)
+
+
+
+
+
+
 
 
 def note_name(pitch):
     """MIDI番号を音名にする（60 → C4）"""
     return pretty_midi.note_number_to_name(int(pitch))
+
+
+
+
+
+
 
 
 def print_detected_notes(midi_data, label):
@@ -86,6 +154,12 @@ def print_detected_notes(midi_data, label):
         print(f"{n.start:.2f} {n.end - n.start:.2f} {note_name(n.pitch)} {n.pitch}")
 
 
+
+
+
+
+
+
 def merge_same_pitch(notes, max_gap=MERGE_GAP_SEC):
     """同じ高さの音が、ほぼ隙間なく続いているときは、1つの音につなげる"""
     merged = []
@@ -96,6 +170,12 @@ def merge_same_pitch(notes, max_gap=MERGE_GAP_SEC):
         else:
             merged.append(n)
     return sorted(merged, key=lambda n: (n.start, n.pitch))
+
+
+
+
+
+
 
 
 def remove_harmonics(notes, tolerance=1):
@@ -116,6 +196,12 @@ def remove_harmonics(notes, tolerance=1):
         if not is_harmonic:
             kept.append(n)
     return kept
+
+
+
+
+
+
 
 
 def absorb_short_notes(notes):
@@ -143,12 +229,24 @@ def absorb_short_notes(notes):
             return notes
 
 
+
+
+
+
+
+
 def clean_notes(notes):
     """後処理：倍音を取り除く → 同じ高さをつなげる → 短い断片を吸収 → もう一度つなげる"""
     notes = remove_harmonics(notes)
     notes = merge_same_pitch(notes)
     notes = absorb_short_notes(notes)
     return merge_same_pitch(notes)
+
+
+
+
+
+
 
 
 def center_pitch(notes):
@@ -163,12 +261,24 @@ def center_pitch(notes):
     return pairs[-1][0]
 
 
+
+
+
+
+
+
 def octave_shift(notes, target_center):
     """音の高さの中心が、目標の中心に一番近くなるような、1オクターブ単位のずらし量（半音）を返す"""
     if not notes:
         return 0
     center = center_pitch(notes)
     return math.floor((target_center - center) / 12 + 0.5) * 12  # ちょうど真ん中なら、高いほうにする
+
+
+
+
+
+
 
 
 def shorten_notes(notes, max_sec):
@@ -180,12 +290,27 @@ def shorten_notes(notes, max_sec):
         note.end = min(note.end, note.start + max_sec)
 
 
+
+
+
+
+
+
 def pitched_to_midi(wav_path, part_type):
     """鼻歌の音程を読み取って、ギター・ベース・ピアノ用のMIDIにする"""
-    _, midi_data, _ = predict(wav_path, model)
+    # 【変更】重い読み込みは、ここで行う。同時に1つだけ解析する
+    from basic_pitch.inference import predict
+    with _predict_lock:
+        _, midi_data, _ = predict(wav_path, get_model())
+        gc.collect()  # 【変更】解析のあと、使い終わったメモリを手放す
+
+
     note_count = sum(len(inst.notes) for inst in midi_data.instruments)
     print(f"検出した音の数: {note_count}")
     print_detected_notes(midi_data, part_type)  # 検出そのままの結果
+
+
+
 
     for inst in midi_data.instruments:
         inst.program = PROGRAMS[part_type]
@@ -194,6 +319,9 @@ def pitched_to_midi(wav_path, part_type):
             inst.notes = clean_notes(inst.notes)
     if part_type in CLEAN_PARTS:
         print_detected_notes(midi_data, f"{part_type}・後処理のあと")
+
+
+
 
     for inst in midi_data.instruments:
         if not inst.notes:
@@ -216,8 +344,15 @@ def pitched_to_midi(wav_path, part_type):
     return midi_data
 
 
+
+
+
+
+
+
 def rhythm_to_midi(wav_path, part_type):
     """鼻歌のリズム（音の立ち上がり）だけを読み取って、決まったドラム音のMIDIにする"""
+    import librosa  # 【変更】ドラムのときだけ読み込む
     y, sr = librosa.load(wav_path, sr=22050, mono=True)
     hop_length = 512
     envelope = librosa.onset.onset_strength(
@@ -236,6 +371,9 @@ def rhythm_to_midi(wav_path, part_type):
     if not onset_times:
         raise ValueError("リズムを検出できませんでした。もう少し大きな声で録音してみてください。")
 
+
+
+
     midi_data = pretty_midi.PrettyMIDI()
     drums = pretty_midi.Instrument(program=0, is_drum=True)
     for t in onset_times:
@@ -249,6 +387,12 @@ def rhythm_to_midi(wav_path, part_type):
         )
     midi_data.instruments.append(drums)
     return midi_data
+
+
+
+
+
+
 
 
 def midi_to_notes(midi_data):
@@ -267,42 +411,74 @@ def midi_to_notes(midi_data):
     return notes
 
 
+
+
+
+
+
+
 def analyze_audio(input_path, part_type):
     """鼻歌の音声ファイルを、編集できるノートの一覧にして返す（音はまだ作らない）"""
     os.makedirs(WORK_DIR, exist_ok=True)
     job = uuid.uuid4().hex[:8]  # ファイル名がかぶらないようにする目印
 
+
+
+
     # 1. どんな形式の音声でもwavにそろえる（ffmpegを使う）
     wav_in = os.path.join(WORK_DIR, f"{job}_in.wav")
-    AudioSegment.from_file(input_path).export(wav_in, format="wav")
+    try:
+        AudioSegment.from_file(input_path).export(wav_in, format="wav")
 
-    # 2. 音声 → ノート（楽器によって読み取り方が違う）
-    if part_type in DRUM_NOTES:
-        midi_data = rhythm_to_midi(wav_in, part_type)   # ドラム：リズムだけ
-    else:
-        midi_data = pitched_to_midi(wav_in, part_type)  # ギター・ベース・ピアノ：音程
+
+        # 2. 音声 → ノート（楽器によって読み取り方が違う）
+        if part_type in DRUM_NOTES:
+            midi_data = rhythm_to_midi(wav_in, part_type)   # ドラム：リズムだけ
+        else:
+            midi_data = pitched_to_midi(wav_in, part_type)  # ギター・ベース・ピアノ：音程
+    finally:
+        _remove(wav_in)  # 【変更】使い終わった一時ファイルを消す
+        gc.collect()
     return midi_to_notes(midi_data)
+
+
+
+
+
+
 
 
 def midi_to_mp3(midi_data, part_type, job):
     """MIDIのデータを、FluidSynthで楽器の音にして、mp3にして、mp3のパスを返す"""
     midi_path = os.path.join(WORK_DIR, f"{job}.mid")
-    midi_data.write(midi_path)
-
-    # FluidSynthでMIDI → wav（オプションは必ずファイル名より前に書く）
     wav_out = os.path.join(WORK_DIR, f"{job}_out.wav")
-    command = ["fluidsynth", "-ni", "-F", wav_out, "-r", "44100"]
-    if part_type in DRY_PARTS:
-        command += ["-R", "0", "-C", "0"]  # リバーブとコーラスを切って、すっきりさせる
-    command += [SOUNDFONT, midi_path]
-    result = subprocess.run(command, capture_output=True, text=True)
-    if not os.path.exists(wav_out):
-        raise RuntimeError(f"FluidSynthの変換に失敗: {result.stderr}")
-
-    # wav → mp3
     mp3_path = os.path.join(WORK_DIR, f"{job}.mp3")
-    AudioSegment.from_wav(wav_out).export(mp3_path, format="mp3")
-    return mp3_path
+    try:
+        midi_data.write(midi_path)
+
+
+        # FluidSynthでMIDI → wav（オプションは必ずファイル名より前に書く）
+        command = ["fluidsynth", "-ni", "-F", wav_out, "-r", "44100"]
+        if part_type in DRY_PARTS:
+            command += ["-R", "0", "-C", "0"]  # リバーブとコーラスを切って、すっきりさせる
+        command += [SOUNDFONT, midi_path]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if not os.path.exists(wav_out):
+            raise RuntimeError(f"FluidSynthの変換に失敗: {result.stderr}")
+
+
+        # wav → mp3
+        AudioSegment.from_wav(wav_out).export(mp3_path, format="mp3")
+        return mp3_path
+    finally:
+        _remove(midi_path)  # 【変更】途中のファイルを消す（mp3は返すので残す）
+        _remove(wav_out)
+
+
+
+
+
+
 
 
 def render_notes(notes, part_type, sustain_scale=1.0, shift_sec=0.0):
@@ -313,6 +489,9 @@ def render_notes(notes, part_type, sustain_scale=1.0, shift_sec=0.0):
         raise ValueError("ノートが1つもありません。")
     os.makedirs(WORK_DIR, exist_ok=True)
     job = uuid.uuid4().hex[:8]
+
+
+
 
     midi_data = pretty_midi.PrettyMIDI()
     if part_type in DRUM_NOTES:
@@ -332,6 +511,12 @@ def render_notes(notes, part_type, sustain_scale=1.0, shift_sec=0.0):
         )
     midi_data.instruments.append(inst)
     return midi_to_mp3(midi_data, part_type, job)
+
+
+
+
+
+
 
 
 def humming_to_instrument(input_path, part_type):
