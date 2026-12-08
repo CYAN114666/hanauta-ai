@@ -5,4 +5,10 @@ pydantic
 librosa
 pretty_midi
 pydub
-basic-pitch
+onnxruntime
+mir_eval
+resampy
+scikit-learn
+scipy
+numpy
+typing_extensions
