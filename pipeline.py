@@ -1,6 +1,7 @@
 import gc
 import math
 import os
+import resource
 import subprocess
 import threading
 import uuid
@@ -12,14 +13,32 @@ from pydub import AudioSegment
 # （ドラムだけを使う間は、TensorFlowなどを読み込まずに済む）
 
 
-
-
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SOUNDFONT = os.environ.get(
     "SOUNDFONT_PATH",
     os.path.join(BASE_DIR, "MuseScore_General.sf2"),
 )
 WORK_DIR = os.path.join(BASE_DIR, "work")
+
+
+
+
+# ---- メモリの測定（原因を調べるための表示。調べ終わったら消してよい） ----
+def rss_mb():
+    """今このプロセスが使っているメモリ(MB)"""
+    with open('/proc/self/status') as f:
+        for line in f:
+            if line.startswith('VmRSS'):
+                return int(line.split()[1]) / 1024
+    return -1
+
+
+
+
+def log_mem(label):
+    """本体と、子プロセス（FluidSynth）の最大メモリを表示する"""
+    child_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
+    print(f"[mem] {label}: 本体 {rss_mb():.0f}MB / 子プロセスの最大 {child_mb:.0f}MB", flush=True)
 
 
 
@@ -65,8 +84,6 @@ PROGRAMS = {
 }
 
 
-
-
 # ---- 音域の住み分け（歌の高さを、1オクターブ単位でずらして、各楽器の中心に近づける） ----
 TARGET_CENTER = {  # 目標の中心の高さ（MIDI番号）。音域の帯が重ならないように決めている
     "bass": 38,    # D2（音域の帯: E1〜C3 = 28〜48）
@@ -80,8 +97,6 @@ TRANSPOSE = {      # オクターブ寄せのあとに、さらに半音単位�
 }
 
 
-
-
 # ---- 検出した音の後処理（ここに書いた楽器だけに効く。ベースは入れていない） ----
 CLEAN_PARTS = ["guitar", "piano"]
 MERGE_GAP_SEC = 0.1                # 同じ高さの音の間がこれ以下なら、1つの音につなげる（秒）
@@ -91,8 +106,6 @@ ABSORB_MAX_GAP_SEC = 0.15          # 吸収するときに許す、音と音の�
 ABSORB_MAX_SEMITONES = 2           # 吸収するときに許す、高さの違い（半音）
 
 
-
-
 # ---- 音が伸びるのを抑える設定（ここに書いた楽器だけに効く。ベースは入れていない） ----
 MAX_NOTE_SEC = {   # 1音の最大の長さ（秒）。反響などで伸びた音を、この長さで切る
     "guitar": 0.7,
@@ -100,8 +113,6 @@ MAX_NOTE_SEC = {   # 1音の最大の長さ（秒）。反響などで伸びた�
 }
 MIN_GAP_SEC = 0.1  # 次の音との間がこれより短いときは、重なりを整えない（秒）
 DRY_PARTS = ["guitar", "piano"]  # リバーブとコーラスを切って、すっきりした音にする楽器
-
-
 
 
 # ---- ドラム（リズムだけ読み取って、決まったドラム音を鳴らす） ----
@@ -115,11 +126,7 @@ ONSET_MIN_GAP = 0.1     # 同じ音を二重に拾わないための最小の間
 ONSET_SKIP_START = 0.1  # 録音の最初のごく短い間は、ノイズを誤って拾いやすいので無視する（秒）
 
 
-
-
 MIN_NOTE_SEC = 0.02     # 編集で音の長さを縮めても、これより短くはしない（秒）
-
-
 
 
 SUPPORTED_PARTS = list(PROGRAMS) + list(DRUM_NOTES)
@@ -127,17 +134,9 @@ SUPPORTED_PARTS = list(PROGRAMS) + list(DRUM_NOTES)
 
 
 
-
-
-
-
 def note_name(pitch):
     """MIDI番号を音名にする（60 → C4）"""
     return pretty_midi.note_number_to_name(int(pitch))
-
-
-
-
 
 
 
@@ -156,10 +155,6 @@ def print_detected_notes(midi_data, label):
 
 
 
-
-
-
-
 def merge_same_pitch(notes, max_gap=MERGE_GAP_SEC):
     """同じ高さの音が、ほぼ隙間なく続いているときは、1つの音につなげる"""
     merged = []
@@ -170,10 +165,6 @@ def merge_same_pitch(notes, max_gap=MERGE_GAP_SEC):
         else:
             merged.append(n)
     return sorted(merged, key=lambda n: (n.start, n.pitch))
-
-
-
-
 
 
 
@@ -196,10 +187,6 @@ def remove_harmonics(notes, tolerance=1):
         if not is_harmonic:
             kept.append(n)
     return kept
-
-
-
-
 
 
 
@@ -231,20 +218,12 @@ def absorb_short_notes(notes):
 
 
 
-
-
-
-
 def clean_notes(notes):
     """後処理：倍音を取り除く → 同じ高さをつなげる → 短い断片を吸収 → もう一度つなげる"""
     notes = remove_harmonics(notes)
     notes = merge_same_pitch(notes)
     notes = absorb_short_notes(notes)
     return merge_same_pitch(notes)
-
-
-
-
 
 
 
@@ -263,20 +242,12 @@ def center_pitch(notes):
 
 
 
-
-
-
-
 def octave_shift(notes, target_center):
     """音の高さの中心が、目標の中心に一番近くなるような、1オクターブ単位のずらし量（半音）を返す"""
     if not notes:
         return 0
     center = center_pitch(notes)
     return math.floor((target_center - center) / 12 + 0.5) * 12  # ちょうど真ん中なら、高いほうにする
-
-
-
-
 
 
 
@@ -288,10 +259,6 @@ def shorten_notes(notes, max_sec):
         if i + 1 < len(notes) and notes[i + 1].start - note.start >= MIN_GAP_SEC:
             note.end = min(note.end, notes[i + 1].start)
         note.end = min(note.end, note.start + max_sec)
-
-
-
-
 
 
 
@@ -310,8 +277,6 @@ def pitched_to_midi(wav_path, part_type):
     print_detected_notes(midi_data, part_type)  # 検出そのままの結果
 
 
-
-
     for inst in midi_data.instruments:
         inst.program = PROGRAMS[part_type]
         inst.pitch_bends = []  # 声の細かい音程のゆらぎを消す
@@ -319,8 +284,6 @@ def pitched_to_midi(wav_path, part_type):
             inst.notes = clean_notes(inst.notes)
     if part_type in CLEAN_PARTS:
         print_detected_notes(midi_data, f"{part_type}・後処理のあと")
-
-
 
 
     for inst in midi_data.instruments:
@@ -342,10 +305,6 @@ def pitched_to_midi(wav_path, part_type):
         if part_type in MAX_NOTE_SEC:
             shorten_notes(inst.notes, MAX_NOTE_SEC[part_type])
     return midi_data
-
-
-
-
 
 
 
@@ -372,8 +331,6 @@ def rhythm_to_midi(wav_path, part_type):
         raise ValueError("リズムを検出できませんでした。もう少し大きな声で録音してみてください。")
 
 
-
-
     midi_data = pretty_midi.PrettyMIDI()
     drums = pretty_midi.Instrument(program=0, is_drum=True)
     for t in onset_times:
@@ -387,10 +344,6 @@ def rhythm_to_midi(wav_path, part_type):
         )
     midi_data.instruments.append(drums)
     return midi_data
-
-
-
-
 
 
 
@@ -413,16 +366,11 @@ def midi_to_notes(midi_data):
 
 
 
-
-
-
-
 def analyze_audio(input_path, part_type):
     """鼻歌の音声ファイルを、編集できるノートの一覧にして返す（音はまだ作らない）"""
     os.makedirs(WORK_DIR, exist_ok=True)
     job = uuid.uuid4().hex[:8]  # ファイル名がかぶらないようにする目印
-
-
+    log_mem("解析の前")
 
 
     # 1. どんな形式の音声でもwavにそろえる（ffmpegを使う）
@@ -436,14 +384,11 @@ def analyze_audio(input_path, part_type):
             midi_data = rhythm_to_midi(wav_in, part_type)   # ドラム：リズムだけ
         else:
             midi_data = pitched_to_midi(wav_in, part_type)  # ギター・ベース・ピアノ：音程
+        log_mem("解析の後")
     finally:
         _remove(wav_in)  # 【変更】使い終わった一時ファイルを消す
         gc.collect()
     return midi_to_notes(midi_data)
-
-
-
-
 
 
 
@@ -462,7 +407,9 @@ def midi_to_mp3(midi_data, part_type, job):
         if part_type in DRY_PARTS:
             command += ["-R", "0", "-C", "0"]  # リバーブとコーラスを切って、すっきりさせる
         command += [SOUNDFONT, midi_path]
+        log_mem("音にする前")
         result = subprocess.run(command, capture_output=True, text=True)
+        log_mem("音にした後")
         if not os.path.exists(wav_out):
             raise RuntimeError(f"FluidSynthの変換に失敗: {result.stderr}")
 
@@ -477,10 +424,6 @@ def midi_to_mp3(midi_data, part_type, job):
 
 
 
-
-
-
-
 def render_notes(notes, part_type, sustain_scale=1.0, shift_sec=0.0):
     """ノートの一覧から、指定した楽器の音のmp3を作って、mp3のパスを返す。
     渡されたノートを、そのまま鳴らす（後処理や音域の調整は、ここではかけない）。
@@ -489,8 +432,6 @@ def render_notes(notes, part_type, sustain_scale=1.0, shift_sec=0.0):
         raise ValueError("ノートが1つもありません。")
     os.makedirs(WORK_DIR, exist_ok=True)
     job = uuid.uuid4().hex[:8]
-
-
 
 
     midi_data = pretty_midi.PrettyMIDI()
@@ -511,10 +452,6 @@ def render_notes(notes, part_type, sustain_scale=1.0, shift_sec=0.0):
         )
     midi_data.instruments.append(inst)
     return midi_to_mp3(midi_data, part_type, job)
-
-
-
-
 
 
 
