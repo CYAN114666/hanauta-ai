@@ -4,6 +4,7 @@ import os
 import resource
 import subprocess
 import threading
+import time
 import uuid
 
 
@@ -39,6 +40,13 @@ def log_mem(label):
     """本体と、子プロセス（FluidSynth）の最大メモリを表示する"""
     child_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
     print(f"[mem] {label}: 本体 {rss_mb():.0f}MB / 子プロセスの最大 {child_mb:.0f}MB", flush=True)
+
+
+
+
+def log_time(label, t0):
+    """t0（time.perf_counter()の値）から今までにかかった秒数を表示する"""
+    print(f"[time] {label}: {time.perf_counter() - t0:.2f}秒", flush=True)
 
 
 
@@ -266,12 +274,20 @@ def shorten_notes(notes, max_sec):
 def pitched_to_midi(wav_path, part_type):
     """鼻歌の音程を読み取って、ギター・ベース・ピアノ用のMIDIにする"""
     # 【変更】重い読み込みは、ここで行う。同時に1つだけ解析する
+    t = time.perf_counter()
     from basic_pitch.inference import predict
+    log_time("5a. Basic Pitchの読み込み（import）", t)
     with _predict_lock:
-        _, midi_data, _ = predict(wav_path, get_model())
+        t = time.perf_counter()
+        model = get_model()
+        log_time("5b. モデルの読み込み（初回のみ重い）", t)
+        t = time.perf_counter()
+        _, midi_data, _ = predict(wav_path, model)
+        log_time("5c. 解析の計算（predict）", t)
         gc.collect()  # 【変更】解析のあと、使い終わったメモリを手放す
 
 
+    t_clean = time.perf_counter()
     note_count = sum(len(inst.notes) for inst in midi_data.instruments)
     print(f"検出した音の数: {note_count}")
     print_detected_notes(midi_data, part_type)  # 検出そのままの結果
@@ -304,6 +320,7 @@ def pitched_to_midi(wav_path, part_type):
         )
         if part_type in MAX_NOTE_SEC:
             shorten_notes(inst.notes, MAX_NOTE_SEC[part_type])
+    log_time("6. 音の一覧の整理（後処理・音域・長さ）", t_clean)
     return midi_data
 
 
@@ -371,12 +388,15 @@ def analyze_audio(input_path, part_type):
     os.makedirs(WORK_DIR, exist_ok=True)
     job = uuid.uuid4().hex[:8]  # ファイル名がかぶらないようにする目印
     log_mem("解析の前")
+    t_all = time.perf_counter()
 
 
     # 1. どんな形式の音声でもwavにそろえる（ffmpegを使う）
     wav_in = os.path.join(WORK_DIR, f"{job}_in.wav")
     try:
+        t = time.perf_counter()
         AudioSegment.from_file(input_path).export(wav_in, format="wav")
+        log_time("4. wavにそろえる（ffmpeg）", t)
 
 
         # 2. 音声 → ノート（楽器によって読み取り方が違う）
@@ -385,6 +405,7 @@ def analyze_audio(input_path, part_type):
         else:
             midi_data = pitched_to_midi(wav_in, part_type)  # ギター・ベース・ピアノ：音程
         log_mem("解析の後")
+        log_time("【解析の合計】4〜6", t_all)
     finally:
         _remove(wav_in)  # 【変更】使い終わった一時ファイルを消す
         gc.collect()
@@ -399,6 +420,7 @@ def midi_to_mp3(midi_data, part_type, job):
     wav_out = os.path.join(WORK_DIR, f"{job}_out.wav")
     mp3_path = os.path.join(WORK_DIR, f"{job}.mp3")
     try:
+        t_all = time.perf_counter()
         midi_data.write(midi_path)
 
 
@@ -408,12 +430,16 @@ def midi_to_mp3(midi_data, part_type, job):
             command += ["-R", "0", "-C", "0"]  # リバーブとコーラスを切って、すっきりさせる
         command += [SOUNDFONT, midi_path]
         log_mem("音にする前")
+        t = time.perf_counter()
         result = subprocess.run(command, capture_output=True, text=True)
+        log_time("7. 楽器の音にする（FluidSynth）", t)
         log_mem("音にした後")
         if not os.path.exists(wav_out):
             raise RuntimeError(f"FluidSynthの変換に失敗: {result.stderr}")
-        
-# wav → mp3（最後の音の終わり + 1.5秒で切る。無音が長く続くのを防ぐ）
+
+
+        # wav → mp3（最後の音の終わり + 1.5秒で切る。無音が長く続くのを防ぐ）
+        t = time.perf_counter()
         seg = AudioSegment.from_wav(wav_out)
         end_sec = max(
             (n.end for inst in midi_data.instruments for n in inst.notes),
@@ -425,8 +451,9 @@ def midi_to_mp3(midi_data, part_type, job):
             print(f"[長さ] {len(seg) / 1000:.1f}秒 → {limit_ms / 1000:.1f}秒に切りました", flush=True)
             seg = seg[:limit_ms]
         seg.export(mp3_path, format="mp3")
+        log_time("8. mp3にする（切り落とし込み）", t)
+        log_time("【音づくりの合計】7〜8", t_all)
         return mp3_path
-    
     finally:
         _remove(midi_path)  # 【変更】途中のファイルを消す（mp3は返すので残す）
         _remove(wav_out)
@@ -468,5 +495,8 @@ def render_notes(notes, part_type, sustain_scale=1.0, shift_sec=0.0):
 
 def humming_to_instrument(input_path, part_type):
     """鼻歌の音声ファイルを、指定した楽器の音のmp3に変換して、mp3のパスを返す（分析 → 音づくり をまとめたもの）"""
+    t_total = time.perf_counter()
     notes = analyze_audio(input_path, part_type)
-    return render_notes(notes, part_type)
+    mp3_path = render_notes(notes, part_type)
+    log_time("【変換の合計】（Cの中だけ。通信は含まない）", t_total)
+    return mp3_path
