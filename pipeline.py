@@ -412,11 +412,21 @@ def midi_to_mp3(midi_data, part_type, job):
         log_mem("音にした後")
         if not os.path.exists(wav_out):
             raise RuntimeError(f"FluidSynthの変換に失敗: {result.stderr}")
-
-
-        # wav → mp3
-        AudioSegment.from_wav(wav_out).export(mp3_path, format="mp3")
+        
+# wav → mp3（最後の音の終わり + 1.5秒で切る。無音が長く続くのを防ぐ）
+        seg = AudioSegment.from_wav(wav_out)
+        end_sec = max(
+            (n.end for inst in midi_data.instruments for n in inst.notes),
+            default=0.0,
+        )
+        limit_ms = int((end_sec + 1.5) * 1000)
+        print(f"[長さ] 最後の音の終わり {end_sec:.1f}秒 / FluidSynthの出力 {len(seg) / 1000:.1f}秒", flush=True)
+        if len(seg) > limit_ms:
+            print(f"[長さ] {len(seg) / 1000:.1f}秒 → {limit_ms / 1000:.1f}秒に切りました", flush=True)
+            seg = seg[:limit_ms]
+        seg.export(mp3_path, format="mp3")
         return mp3_path
+    
     finally:
         _remove(midi_path)  # 【変更】途中のファイルを消す（mp3は返すので残す）
         _remove(wav_out)
