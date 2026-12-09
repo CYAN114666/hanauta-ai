@@ -16,6 +16,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # basic-pitch本体だけを入れる（TensorFlowを引き込ませない）
 RUN pip install --no-cache-dir --no-deps basic-pitch
 
+ENV NUMBA_CACHE_DIR=/app/.numba_cache
+RUN python -c "import numpy as np, soundfile as sf; sf.write('/tmp/w.wav', (0.3np.sin(2np.pi440np.arange(44100)/22050)).astype('float32'), 22050); from basic_pitch.inference import predict; from basic_pitch import ICASSP_2022_MODEL_PATH; predict('/tmp/w.wav', ICASSP_2022_MODEL_PATH); print('warm-up done')"
 
 # 確認：読み込めるか、どのモデルが選ばれるか（ビルドのログに出る）
 RUN python -c "from basic_pitch import ICASSP_2022_MODEL_PATH; print('MODEL:', ICASSP_2022_MODEL_PATH)"
