@@ -426,7 +426,7 @@ def midi_to_mp3(midi_data, part_type, job):
 
         # FluidSynthでMIDI → wav（オプションは必ずファイル名より前に書く）
         command = ["fluidsynth", "-ni", "-o", "synth.dynamic-sample-loading=1",
-                   "-F", wav_out, "-r", "44100"]
+                   "-F", wav_out, "-r", "22050"]
         if part_type in DRY_PARTS:
             command += ["-R", "0", "-C", "0"]  # リバーブとコーラスを切って、すっきりさせる
         command += [SOUNDFONT, midi_path]
